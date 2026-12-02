@@ -184,8 +184,74 @@ namespace BundleSystem
             var newBundle = new AssetBundleBuild();
             newBundle.assetBundleName = setting.BundleName;
             newBundle.assetNames = assetPathes.ToArray();
-            newBundle.addressableNames = loadPathes.ToArray();
+            newBundle.addressableNames = MakeAddressableNamesUnique(setting.BundleName, newBundle.assetNames, loadPathes);
             return newBundle;
+        }
+
+        /// <summary>
+        /// Load names are file paths without extension, so 'Water.mat' and 'Water.prefab' in one folder
+        /// both become 'Water'. The Scriptable Build Pipeline (Unity 6) rejects duplicate internal ids
+        /// within a bundle and fails the whole build. Resolve each clash: the most loadable asset
+        /// (prefab, then ScriptableObject, scene, material, model, text, anything else; ties by path)
+        /// keeps the plain name so existing runtime lookups still find it; the others get their
+        /// extension appended ('Water.mat'). Comparison ignores case because bundle lookups do.
+        /// </summary>
+        static string[] MakeAddressableNamesUnique(string bundleName, string[] assetPaths, List<string> loadNames)
+        {
+            var result = loadNames.ToArray();
+            if (result.Length != assetPaths.Length) return result;
+
+            var renamed = new List<string>();
+            var groups = Enumerable.Range(0, result.Length)
+                .GroupBy(i => result[i], StringComparer.OrdinalIgnoreCase)
+                .Where(g => g.Count() > 1);
+
+            foreach (var group in groups)
+            {
+                var ordered = group
+                    .OrderBy(i => LoadPriority(assetPaths[i]))
+                    .ThenBy(i => assetPaths[i], StringComparer.Ordinal)
+                    .ToList();
+
+                for (int k = 1; k < ordered.Count; k++)
+                {
+                    int i = ordered[k];
+                    string extension = Path.GetExtension(assetPaths[i]);
+                    string newName = result[i] + extension;
+                    result[i] = newName;
+                    renamed.Add($"{assetPaths[i]} -> '{newName}' (plain '{group.Key}' kept by {assetPaths[ordered[0]]})");
+                }
+            }
+
+            // appending the extension can only collide if two clashing assets share an extension
+            // differing only by case; fall back to the full asset path, which is always unique
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < result.Length; i++)
+            {
+                if (seen.Add(result[i])) continue;
+                renamed.Add($"{assetPaths[i]} -> '{assetPaths[i]}' (still clashing after extension)");
+                result[i] = assetPaths[i];
+                seen.Add(result[i]);
+            }
+
+            if (renamed.Count > 0)
+            {
+                Debug.LogWarning($"Bundle '{bundleName}': {renamed.Count} asset(s) share a load name with another asset; renamed:\n  " + string.Join("\n  ", renamed));
+            }
+            return result;
+        }
+
+        static int LoadPriority(string assetPath)
+        {
+            if (assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) return 0;
+            var mainType = AssetDatabase.GetMainAssetTypeAtPath(assetPath);
+            if (mainType == null) return 7;
+            if (typeof(ScriptableObject).IsAssignableFrom(mainType)) return 1;
+            if (mainType == typeof(SceneAsset)) return 2;
+            if (typeof(Material).IsAssignableFrom(mainType)) return 3;
+            if (mainType == typeof(GameObject)) return 4;
+            if (typeof(TextAsset).IsAssignableFrom(mainType)) return 5;
+            return 6;
         }
 
         public static void BuildAssetBundles(AssetbundleBuildSettings settings, BuildType buildType, BuildTarget buildTarget, string singleBundle = null)
